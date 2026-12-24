@@ -10,6 +10,7 @@
 #include <esp_timer.h>
 #include <esp_arduino_version.h>
 #include "protocol.h"
+#include "auth.h"
 
 #define GATE_ID 2 // 1 = start, 2 = finish
 
@@ -57,19 +58,21 @@ int sampleCount = 0, sampleIdx = 0;
 int64_t bestOffset = 0;
 int32_t bestRtt = -1; // -1 means we've never synced
 uint32_t lastSyncMs = 0;
+uint32_t baseBoot = 0; // which base session the offset is for, 0 = never synced
+int64_t pingT0 = 0; // when we sent the ping we're waiting on, 0 = not waiting
 portMUX_TYPE syncMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Grab the current best sync numbers safely (the radio callback can change them anytime)
-void getSync(int64_t &off, int32_t &rtt, uint32_t &lastMs) {
+void getSync(int64_t &off, int32_t &rtt, uint32_t &lastMs, uint32_t &boot) {
   portENTER_CRITICAL(&syncMux);
-  off = bestOffset; rtt = bestRtt; lastMs = lastSyncMs;
+  off = bestOffset; rtt = bestRtt; lastMs = lastSyncMs; boot = baseBoot;
   portEXIT_CRITICAL(&syncMux);
 }
 
 // True if we have a recent, usable clock offset
 bool isSynced() {
-  int64_t off; int32_t rtt; uint32_t lastMs;
-  getSync(off, rtt, lastMs);
+  int64_t off; int32_t rtt; uint32_t lastMs, boot;
+  getSync(off, rtt, lastMs, boot);
   return rtt >= 0 && (millis() - lastMs) < SYNC_STALE_MS;
 }
 
@@ -98,18 +101,22 @@ void handleRecv(const uint8_t *data, int len) {
   // ignore anything that isn't ours or isn't meant for this gate
   if (h->magic != TG_MAGIC || h->gate != GATE_ID) return;
 
-  if (h->type == MSG_SYNC_RESP && len == sizeof(SyncResp)) {
+  if (h->type == MSG_SYNC_RESP) {
     // Base answered our sync ping. Same math NTP uses:
     // t0 = we sent, t1 = base got it, t2 = base replied, now = we got the reply
     SyncResp r;
-    memcpy(&r, data, sizeof r);
+    if (!openMsg(data, len, r)) return; // not signed with our key
     int64_t rtt = (now - r.t0) - (r.t2 - r.t1); // time spent in the air, there and back
     if (rtt < 0 || rtt > MAX_RTT_US) return;
     int64_t offset = ((r.t1 - r.t0) + (r.t2 - now)) / 2;
 
     portENTER_CRITICAL(&syncMux);
-    // big jump = base got rebooted, old samples are junk now
-    if (sampleCount > 0 && llabs(offset - bestOffset) > 50000) sampleCount = sampleIdx = 0;
+    // only take the answer to the ping we just sent, and only once
+    if (pingT0 == 0 || r.t0 != pingT0) { portEXIT_CRITICAL(&syncMux); return; }
+    pingT0 = 0;
+    // base got rebooted, old samples are junk now
+    if (r.bootId != baseBoot || (sampleCount > 0 && llabs(offset - bestOffset) > 50000)) sampleCount = sampleIdx = 0;
+    baseBoot = r.bootId;
     samples[sampleIdx] = {offset, (int32_t)rtt};
     sampleIdx = (sampleIdx + 1) % NS;
     if (sampleCount < NS) sampleCount++;
@@ -122,10 +129,10 @@ void handleRecv(const uint8_t *data, int len) {
     lastSyncMs = millis();
     portEXIT_CRITICAL(&syncMux);
 
-  } else if (h->type == MSG_EVENT_ACK && len == sizeof(EventAck)) {
+  } else if (h->type == MSG_EVENT_ACK) {
     // Base confirmed a break. loop() will take it off the send list.
     EventAck a;
-    memcpy(&a, data, sizeof a);
+    if (!openMsg(data, len, a)) return;
     lastAckSeq = a.seq;
     ackReceived = true;
   }
@@ -227,14 +234,15 @@ void loop() {
   // otherwise we can't convert the time to the base's clock.
   static uint32_t lastSendMs = 0;
   if (qLen && isSynced() && nowMs - lastSendMs >= RESEND_MS) {
-    int64_t off; int32_t rtt; uint32_t lastMs;
-    getSync(off, rtt, lastMs);
+    int64_t off; int32_t rtt; uint32_t lastMs, boot;
+    getSync(off, rtt, lastMs, boot);
     EventMsg m;
     m.h = {TG_MAGIC, MSG_EVENT, GATE_ID};
     m.seq = q[qHead].seq;
     m.tBase = q[qHead].tLocal + off; // our time -> base time
     m.rttUs = (uint16_t)min<int32_t>(rtt, 65535);
-    esp_now_send(BCAST, (uint8_t *)&m, sizeof m);
+    m.bootId = boot;
+    if (signMsg(m)) esp_now_send(BCAST, (uint8_t *)&m, sizeof m);
     lastSendMs = nowMs;
   }
 
@@ -243,15 +251,21 @@ void loop() {
   static uint32_t lastPingMs = 0;
   if (nowMs - lastPingMs >= SYNC_PERIOD_MS) {
     lastPingMs = nowMs;
-    int64_t off; int32_t rtt; uint32_t lastMs;
-    getSync(off, rtt, lastMs);
+    int64_t off; int32_t rtt; uint32_t lastMs, boot;
+    getSync(off, rtt, lastMs, boot);
     SyncReq r;
     r.h = {TG_MAGIC, MSG_SYNC_REQ, GATE_ID};
     r.beamOk = beamOk;
     r.synced = isSynced();
     r.rttUs = rtt < 0 ? 65535 : (uint16_t)min<int32_t>(rtt, 65535);
+    r.bootId = boot;
     r.t0 = esp_timer_get_time(); // set right before sending so it's as accurate as possible
-    esp_now_send(BCAST, (uint8_t *)&r, sizeof r);
+    r.tBase = r.t0 + off;
+    portENTER_CRITICAL(&syncMux);
+    pingT0 = r.t0;
+    portEXIT_CRITICAL(&syncMux);
+    // signing takes a moment, but the base signs its reply too, so it mostly cancels out
+    if (signMsg(r)) esp_now_send(BCAST, (uint8_t *)&r, sizeof r);
   }
 
   // LED follows the beam, with a quick blip once a second if we lost the base
@@ -263,8 +277,8 @@ void loop() {
   static uint32_t lastPrintMs = 0;
   if (nowMs - lastPrintMs >= 1000) {
     lastPrintMs = nowMs;
-    int64_t off; int32_t rtt; uint32_t lastMs;
-    getSync(off, rtt, lastMs);
+    int64_t off; int32_t rtt; uint32_t lastMs, boot;
+    getSync(off, rtt, lastMs, boot);
     Serial.printf("[G%d] beam=%s ready=%d synced=%d rtt=%ldus queued=%d\n", GATE_ID,
                   beamOk ? "OK" : "BLOCKED", ready, isSynced(), (long)rtt, qLen);
   }

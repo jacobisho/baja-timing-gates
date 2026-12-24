@@ -12,14 +12,17 @@
 #include <esp_timer.h>
 #include <esp_arduino_version.h>
 #include "protocol.h"
+#include "auth.h"
 
 const char *AP_SSID = "BajaTimer";
-const char *AP_PASS = "ertwertwertwertw"; // needs 8+ chars
+static_assert(sizeof(AP_PASS) - 1 >= 12, "set AP_PASS in secrets.h, run make_secrets.py");
 
 const int BUTTON_PIN = 0; // BOOT button
 const int LED_PIN = 2; // blue LED on the board
 const uint32_t GATE_TIMEOUT_MS = 1500; // gate shows OFFLINE if we haven't heard from it in 1.5 s
 const int MAX_RUNS = 50; // how many runs we keep in the history
+const int64_t MAX_CLOCK_ERR_US = 50000; // a gate's idea of our clock can be off by this much, 50 ms
+const int64_t EVENT_MAX_AGE = 11000000; // gates give up on a break after 10 s, so anything older is a recording
 
 // sending to all FFs = broadcast, so we don't need the gates' MAC addresses
 static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -34,8 +37,10 @@ struct GateInfo {
   uint16_t rtt; // its sync quality
   bool seqValid;
   uint32_t lastSeq; // last break number, so we can ignore resends
+  int64_t lastT; // time of the last break we took, new ones have to be later
 };
 GateInfo gates[3] = {};
+uint32_t bootId; // random each power up, so messages recorded before a reboot don't count
 // the radio callback writes gates[] and the web page reads it, so it needs a lock
 portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -67,17 +72,22 @@ void handleRecv(const uint8_t *data, int len) {
   if (h->magic != TG_MAGIC || h->gate < 1 || h->gate > 2) return;
   uint8_t g = h->gate;
 
-  if (h->type == MSG_SYNC_REQ && len == sizeof(SyncReq)) {
+  if (h->type == MSG_SYNC_REQ) {
     // Gate wants the time. Send back when we got its message (t1) and when
     // we're replying (t2), and it works out the difference between our clocks.
     SyncReq q;
-    memcpy(&q, data, sizeof q);
+    if (!openMsg(data, len, q)) return; // not signed with our key
     SyncResp r;
     r.h = {TG_MAGIC, MSG_SYNC_RESP, g};
     r.t0 = q.t0;
     r.t1 = tRx;
     r.t2 = esp_timer_get_time(); // set right before sending so it's as accurate as possible
-    esp_now_send(BCAST, (uint8_t *)&r, sizeof r);
+    r.bootId = bootId;
+    if (signMsg(r)) esp_now_send(BCAST, (uint8_t *)&r, sizeof r);
+
+    // A replayed ping still gets an answer, but the gate ignores it. It can't
+    // make a dead gate look alive though, because its clock reading is old.
+    if (q.bootId != bootId || llabs(q.tBase - tRx) > MAX_CLOCK_ERR_US) return;
 
     // the ping also tells us the gate is alive and whether its beam is lined up
     portENTER_CRITICAL(&gMux);
@@ -88,23 +98,29 @@ void handleRecv(const uint8_t *data, int len) {
     gates[g].rtt = q.rttUs;
     portEXIT_CRITICAL(&gMux);
 
-  } else if (h->type == MSG_EVENT && len == sizeof(EventMsg)) {
+  } else if (h->type == MSG_EVENT) {
     // A gate's beam broke
     EventMsg e;
-    memcpy(&e, data, sizeof e);
+    if (!openMsg(data, len, e)) return;
+    // from before a reboot, too old, or in the future = not a real break
+    if (e.bootId != bootId || e.tBase > tRx + MAX_CLOCK_ERR_US || e.tBase < tRx - EVENT_MAX_AGE) return;
     EventAck a;
     a.h = {TG_MAGIC, MSG_EVENT_ACK, g};
     a.seq = e.seq;
     // ack repeats too, the gate probably just missed our first ack
-    esp_now_send(BCAST, (uint8_t *)&a, sizeof a);
+    if (signMsg(a)) esp_now_send(BCAST, (uint8_t *)&a, sizeof a);
 
-    // same break number as last time = a resend we already handled
+    // same break number as last time = a resend we already handled.
+    // not later than the last one = somebody replaying an old break.
     bool dup;
     portENTER_CRITICAL(&gMux);
-    dup = gates[g].seqValid && gates[g].lastSeq == e.seq;
-    gates[g].seqValid = true;
-    gates[g].lastSeq = e.seq;
-    gates[g].lastSeenMs = millis();
+    dup = gates[g].seqValid && (gates[g].lastSeq == e.seq || e.tBase <= gates[g].lastT);
+    if (!dup) {
+      gates[g].seqValid = true;
+      gates[g].lastSeq = e.seq;
+      gates[g].lastT = e.tBase;
+      gates[g].lastSeenMs = millis();
+    }
     portEXIT_CRITICAL(&gMux);
 
     // hand it to loop() instead of doing the timer logic in here
@@ -208,7 +224,7 @@ const dist=()=>parseFloat($('dist').value)||0;
 const fmt=us=>(Math.max(0,us)/1e6).toFixed(3);
 const kmh=us=>{const d=dist();return d&&us>0?(d/(us/1e6)*3.6).toFixed(1):''};
 // reset button tells the board to re-arm
-$('arm').onclick=async()=>{try{await fetch('/arm',{method:'POST'})}catch(e){};poll()};
+$('arm').onclick=async()=>{try{await fetch('/arm',{method:'POST',headers:{'X-Timer':'1'}})}catch(e){};poll()};
 
 // one gate's status card
 function gateHtml(g,name){
@@ -317,6 +333,7 @@ void setup() {
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS, TG_CHANNEL);
   WiFi.setSleep(false);
+  do bootId = esp_random(); while (bootId == 0); // radio is on by now, so this is properly random
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("ESP-NOW init failed, rebooting");
@@ -334,13 +351,21 @@ void setup() {
   // web pages
   server.on("/", HTTP_GET, [] { server.send_P(200, "text/html", PAGE); });
   server.on("/status", HTTP_GET, handleStatus);
-  server.on("/arm", HTTP_POST, [] { armTimer(); server.send(200, "text/plain", "ok"); });
+  // Only our own page can send the X-Timer header, so some other site open on
+  // your phone can't reset the timer in the middle of a run.
+  static const char *keep[] = {"X-Timer"};
+  server.collectHeaders(keep, 1);
+  server.on("/arm", HTTP_POST, [] {
+    if (server.header("X-Timer") != "1") { server.send(403, "text/plain", "no"); return; }
+    armTimer();
+    server.send(200, "text/plain", "ok");
+  });
   server.on("/runs.csv", HTTP_GET, handleCsv);
   server.begin();
 
   armTimer(); // start out ready to go
-  Serial.printf("Base ready. Join WiFi \"%s\" (password \"%s\") and open http://%s\n",
-                AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
+  Serial.printf("Base ready. Join WiFi \"%s\" and open http://%s\n",
+                AP_SSID, WiFi.softAPIP().toString().c_str());
 }
 
 void loop() {

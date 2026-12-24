@@ -71,21 +71,22 @@ Power it with USB, from a power bank or a laptop. A laptop also lets you log res
 ## Flashing (Arduino IDE or arduino-cli)
 
 1. Install the **esp32 by Espressif** board package. Choose the board **ESP32 Dev Module**.
-2. Open `gate/gate.ino`, set `#define GATE_ID 1`, and upload to the start‑gate ESP32.
-3. Change it to `#define GATE_ID 2` and upload to the finish‑gate ESP32.
-4. Open `base/base.ino` and upload to the third ESP32.
+2. Run `python3 make_secrets.py` once. It makes the radio key and the wifi password.
+3. Open `gate/gate.ino`, set `#define GATE_ID 1`, and upload to the start‑gate ESP32.
+4. Change it to `#define GATE_ID 2` and upload to the finish‑gate ESP32.
+5. Open `base/base.ino` and upload to the third ESP32.
 
 With arduino-cli:
 ```bash
 arduino-cli compile --upload -p /dev/cu.usbserial-XXXX --fqbn esp32:esp32:esp32 gate
 ```
 
-`protocol.h` is copied into both sketch folders. If you edit it, keep both copies identical.
+`protocol.h` and `auth.h` are copied into both sketch folders. If you edit one, keep both copies identical.
 
 ## Using it at the track
 
 1. Place the gates at the start and finish lines (e.g. 150 ft / 45.72 m apart). Laser on one side, receiver box on the other, **same height on both gates**, aimed at the same part of the car (e.g. bumper height, so the tires don't block first).
-2. Power everything. Connect your phone to WiFi **BajaTimer** (password: `AP_PASS` in `base.ino`) and open **http://192.168.4.1**. If the phone complains "no internet", tell it to stay connected. Turning off mobile data can help.
+2. Power everything. Connect your phone to WiFi **BajaTimer** (password: `AP_PASS` in `base/secrets.h`) and open **http://192.168.4.1**. If the phone complains "no internet", tell it to stay connected. Turning off mobile data can help.
 3. Align each laser until the gate's onboard blue LED is solid ON and the page shows **BEAM OK**.
 4. Enter the gate distance on the page if you want average speed (it's remembered).
 5. Press **RESET / ARM** → run → read the time → press **RESET / ARM** for the next run.
@@ -120,14 +121,15 @@ The bottom of the page shows **"Last breaks: finish − start = x ms"**. This is
 | `BEAM_PRESENT_LEVEL` | gate.ino | LOW | our receivers read LOW when lit; swap to HIGH if the LED shows "blocked" when aligned |
 | `CONFIRM_US` | gate.ino | 1000 | minimum block length to count |
 | `CLEAR_MS` | gate.ino | 250 | lockout until the beam is clear again |
-| `AP_SSID` / `AP_PASS` | base.ino | BajaTimer / (see file) | password needs 8+ characters |
+| `AP_SSID` | base.ino | BajaTimer | wifi name |
+| `TG_KEY` / `AP_PASS` | secrets.h | random | made by `make_secrets.py`; the key must match on all three boards |
 | `TG_CHANNEL` | protocol.h | 6 | WiFi channel; must match everywhere |
-| `TG_MAGIC` | protocol.h | 0xBA1A | change it if another team nearby runs this same code |
+| `TG_MAGIC` | protocol.h | 0xBA1B | change it if another team nearby runs this same code |
 
 ## Troubleshooting
 | Symptom | Fix |
 |---|---|
-| Gate shows OFFLINE | Check `TG_CHANNEL` matches on all boards, both sketches use the same `protocol.h`, and the gate has power. |
+| Gate shows OFFLINE | Check `TG_CHANNEL` matches on all boards, both sketches use the same `protocol.h` and `secrets.h`, and the gate has power. |
 | BEAM OK/BLOCKED shows the opposite of reality | Flip `BEAM_PRESENT_LEVEL`. |
 | Always BEAM OK, even when blocked | Sunlight is saturating the receiver. Add a shroud tube. |
 | Timer never starts | Start gate must show BEAM OK while armed. It only fires after the beam has been clear for 250 ms. |
