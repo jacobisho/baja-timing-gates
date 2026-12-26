@@ -35,12 +35,14 @@ static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 portMUX_TYPE isrMux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool edgePending = false;
 volatile int64_t edgeTime = 0;
+volatile int64_t newestEdge = 0; // edgeTime stays put while a break is pending, this one always moves
 
 // Runs the instant the beam gets blocked. Keep it tiny: just note the time.
 // loop() decides later if it was a real break or just a flicker.
 void IRAM_ATTR onBeamBlocked() {
   int64_t now = esp_timer_get_time();
   portENTER_CRITICAL_ISR(&isrMux);
+  newestEdge = now;
   if (!edgePending) {
     edgeTime = now;
     edgePending = true;
@@ -186,6 +188,15 @@ void setup() {
 
 void loop() {
   uint32_t nowMs = millis();
+
+  // Did the interrupt catch something? Copy it out under the lock. This has to happen
+  // before we read the beam. The other way around, a car breaking the beam in between
+  // looks like a flicker and gets thrown out.
+  bool pending; int64_t tEdge, tNewest;
+  portENTER_CRITICAL(&isrMux);
+  pending = edgePending; tEdge = edgeTime; tNewest = newestEdge;
+  portEXIT_CRITICAL(&isrMux);
+
   bool beamOk = digitalRead(RX_PIN) == BEAM_PRESENT_LEVEL; // true = laser is hitting the receiver
 
   // don't fire again until the beam's been clear for a bit, otherwise the
@@ -195,11 +206,6 @@ void loop() {
   if (!beamOk) lastBlockedMs = nowMs;
   if (!ready && beamOk && nowMs - lastBlockedMs >= CLEAR_MS) ready = true;
 
-  // Did the interrupt catch something? Copy it out under the lock.
-  bool pending; int64_t tEdge;
-  portENTER_CRITICAL(&isrMux);
-  pending = edgePending; tEdge = edgeTime;
-  portEXIT_CRITICAL(&isrMux);
   if (pending) {
     bool done = true;
     if (!ready || beamOk) {
@@ -215,7 +221,9 @@ void loop() {
     }
     if (done) {
       portENTER_CRITICAL(&isrMux);
-      edgePending = false;
+      // if the beam broke again since we copied it, look at that one next loop
+      if (newestEdge != tNewest) edgeTime = newestEdge;
+      else edgePending = false;
       portEXIT_CRITICAL(&isrMux);
     }
   }

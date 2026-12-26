@@ -57,7 +57,13 @@ inline void delay(int) {}
 
 inline void pinMode(int, int) {}
 inline void digitalWrite(int, int) {}
-inline int digitalRead(int pin) { return pin == 27 ? beamPin : HIGH; }
+inline std::function<void()> afterBeamRead; // lets a test break the beam right after the sketch looked at it
+inline int digitalRead(int pin) {
+  if (pin != 27) return HIGH;
+  int v = beamPin;
+  if (afterBeamRead) { auto f = afterBeamRead; afterBeamRead = nullptr; f(); }
+  return v;
+}
 #define digitalPinToInterrupt(p) p
 inline void attachInterrupt(int, void (*)(), int) {}
 template <class T> T min(T a, T b) { return a < b ? a : b; }

@@ -164,6 +164,25 @@ int main() {
   timerHeader = "1"; routes["/arm"]();
   check(httpCode == 200 && base::state == base::ARMED, "reset from our page works");
 
+  // the car breaks the beam just after the gate looked at it
+  auto carArrives = [] { beamPin = 1; gate::onBeamBlocked(); };
+  uint32_t seq = gate::nextSeq;
+  afterBeamRead = carArrives;
+  run(50); beamPin = 0; run(400);
+  check(gate::nextSeq == seq + 1, "break right after the beam was read still counts");
+
+  // same, but while the gate is busy throwing out a flicker
+  seq = gate::nextSeq;
+  atGate(); gate::onBeamBlocked();
+  afterBeamRead = carArrives;
+  run(50); beamPin = 0; run(400);
+  check(gate::nextSeq == seq + 1, "break during a flicker still counts");
+
+  seq = gate::nextSeq;
+  atGate(); gate::onBeamBlocked();
+  run(50);
+  check(gate::nextSeq == seq, "a flicker alone does not count");
+
   printf("%d checks, %d failed\n", checks, failed);
   return failed != 0;
 }
